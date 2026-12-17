@@ -20,7 +20,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,7 +39,6 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -55,7 +53,6 @@ class MainActivity : ComponentActivity() {
     private var tick by mutableIntStateOf(0)
     private var pending: Pair<String, String>? = null
     private var lastSync = 0L
-    private var syncJob: Job? = null
 
     private val saver = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -64,13 +61,9 @@ class MainActivity : ComponentActivity() {
         if (uri != null && p != null) {
             lifecycleScope.launch(Dispatchers.IO) {
                 val ok = try {
-                    contentResolver.openOutputStream(uri)?.use {
-                        Xlsx.write(it, addAverages(store, p.first, p.second, buildExport(store, p.first, p.second)))
-                    }
+                    contentResolver.openOutputStream(uri)?.use { Xlsx.write(it, addAverages(store, p.first, p.second, buildExport(store, p.first, p.second))) }
                     true
-                } catch (e: Exception) {
-                    false
-                }
+                } catch (e: Exception) { false }
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@MainActivity, if (ok) "Exported" else "Export failed", Toast.LENGTH_LONG).show()
                 }
@@ -83,12 +76,7 @@ class MainActivity : ComponentActivity() {
         val appCtx = applicationContext
         Thread { schedule(appCtx) }.start()
         setContent {
-            PhoneTimeApp(
-                access = access,
-                tick = tick,
-                store = store,
-                onGrant = { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
-            ) { f, t, name ->
+            PhoneTimeApp(access, tick, store, { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }) { f, t, name ->
                 pending = f to t
                 saver.launch(name)
             }
@@ -101,8 +89,7 @@ class MainActivity : ComponentActivity() {
         val now = System.currentTimeMillis()
         if (access && now - lastSync > 120_000) {
             lastSync = now
-            syncJob?.cancel()
-            syncJob = lifecycleScope.launch(Dispatchers.IO) {
+            lifecycleScope.launch(Dispatchers.IO) {
                 delay(2500)
                 Sync.run(this@MainActivity)
                 withContext(Dispatchers.Main) { tick = tick + 1 }
@@ -121,10 +108,7 @@ enum class Mode(val title: String) { DAY("Day"), WEEK("Week"), MONTH("Month"), Y
 private data class Snap(val totals: Map<String, Long>, val unlocks: Map<String, Int>, val apps: List<AppUse>)
 private class Opt(val title: String, val sub: String, val from: String, val to: String, val file: String)
 
-private fun fmt(ms: Long): String {
-    val m = ms / 60000
-    return if (m >= 60) "${m / 60}h ${m \% 60}m" else "${m}m"
-}
+private fun fmt(ms: Long): String { val m = ms / 60000; return if (m >= 60) "${m / 60}h ${m % 60}m" else "${m}m" }
 
 private fun rangeOf(m: Mode, a: LocalDate): Pair<LocalDate, LocalDate> = when (m) {
     Mode.DAY -> a to a
@@ -145,7 +129,7 @@ private fun label(m: Mode, a: LocalDate): String {
     val s = DateTimeFormatter.ofPattern("d MMM")
     return when (m) {
         Mode.DAY -> a.format(DateTimeFormatter.ofPattern("EEE, d MMM yyyy"))
-        Mode.WEEK -> "${r.first.format(s)} –${r.second.format(s)}"
+        Mode.WEEK -> "${r.first.format(s)} – ${r.second.format(s)}"
         Mode.MONTH -> a.format(DateTimeFormatter.ofPattern("MMMM yyyy"))
         Mode.YEAR -> a.year.toString()
     }
@@ -159,12 +143,7 @@ private fun buckets(m: Mode, r: Pair<LocalDate, LocalDate>, d: Map<String, Long>
     }
     Mode.YEAR -> {
         val sums = LongArray(12)
-        for ((k, v) in d) {
-            val mo = if (k.length >= 7) k.substring(5, 7).toIntOrNull() else null
-            if (mo != null && mo in 1..12) {
-                sums[mo - 1] += v
-            }
-        }
+        for ((k, v) in d) { val mo = k.substring(5, 7).toInt(); sums[mo - 1] += v }
         (1..12).map { mo -> "JFMAMJJASOND"[mo - 1].toString() to sums[mo - 1] }
     }
 }
@@ -193,15 +172,12 @@ private fun Permission(onGrant: () -> Unit) {
 
 @Composable
 private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> Unit) {
-    var modeName by rememberSaveable { mutableStateOf(Mode.WEEK.name) }
-    val mode = Mode.valueOf(modeName)
-    var anchorStr by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
-    val anchor = LocalDate.parse(anchorStr)
-
+    var mode by remember { mutableStateOf(Mode.WEEK) }
+    var anchor by remember { mutableStateOf(LocalDate.now()) }
     var sel by remember { mutableStateOf<AppUse?>(null) }
     var dlg by remember { mutableStateOf(false) }
     var snap by remember { mutableStateOf<Snap?>(null) }
-    var appDays by remember { mutableStateOf>(emptyMap()) }
+    var appDays by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var avgs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     val appCtx = LocalContext.current.applicationContext
     val r = rangeOf(mode, anchor)
@@ -243,15 +219,9 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
         }
     }
 
-    // Preload icons in small batches to prevent scrolling lag on startup
     LaunchedEffect(snap) {
         val list = snap?.apps ?: return@LaunchedEffect
-        withContext(Dispatchers.IO) {
-            list.chunked(5).forEach { chunk ->
-                chunk.forEach { IconCache.load(appCtx, it.pkg) }
-                delay(100)
-            }
-        }
+        withContext(Dispatchers.IO) { list.take(20).forEach { IconCache.load(appCtx, it.pkg) } }
     }
     BackHandler(enabled = sel != null) { sel = null }
 
@@ -310,7 +280,7 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
                         Box(
                             Modifier.weight(1f).clip(RoundedCornerShape(11.dp))
                                 .background(if (on) Accent else Color.Transparent)
-                                .clickable { modeName = m.name }.padding(vertical = 10.dp),
+                                .clickable { mode = m }.padding(vertical = 10.dp),
                             contentAlignment = Alignment.Center
                         ) { Text(m.title, color = if (on) Bg else Dim, fontWeight = FontWeight.SemiBold) }
                     }
@@ -318,10 +288,10 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
             }
             item {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("‹", color = Color.White, fontSize = 30.sp, modifier = Modifier.clickable { anchorStr = shift(mode, anchor, -1).toString() }.padding(horizontal = 16.dp))
+                    Text("‹", color = Color.White, fontSize = 30.sp, modifier = Modifier.clickable { anchor = shift(mode, anchor, -1) }.padding(horizontal = 16.dp))
                     Text(label(mode, anchor), color = Color.White, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
                     Text("›", color = if (canNext) Color.White else Line, fontSize = 30.sp,
-                        modifier = Modifier.clickable(enabled = canNext) { anchorStr = shift(mode, anchor, 1).toString() }.padding(horizontal = 16.dp))
+                        modifier = Modifier.clickable(enabled = canNext) { anchor = shift(mode, anchor, 1) }.padding(horizontal = 16.dp))
                 }
             }
             item {
@@ -427,7 +397,6 @@ private fun Stat(title: String, value: String, modifier: Modifier) {
 
 @Composable
 private fun BarChart(items: List<Pair<String, Long>>) {
-    if (items.isEmpty()) return
     val max = (items.maxOfOrNull { it.second } ?: 0L).coerceAtLeast(1L)
     Column {
         Text("Peak ${fmt(max)}", color = Dim, fontSize = 11.sp)
@@ -479,3 +448,6 @@ private fun AppIcon(pkg: String, label: String, size: Dp = 40.dp) {
     val b = bmp
     if (b != null) Image(bitmap = b, contentDescription = null, modifier = Modifier.size(size).clip(RoundedCornerShape(10.dp)))
     else Box(Modifier.size(size).clip(CircleShape).background(Line), contentAlignment = Alignment.Center) {
+        Text(label.take(1).uppercase(), color = Accent, fontWeight = FontWeight.Bold)
+    }
+}
