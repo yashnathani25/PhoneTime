@@ -208,3 +208,37 @@ fun buildExport(store: Store, from: String, to: String): List<Pair<String, List<
     }
     return listOf("Daily Summary" to daily, "App Usage" to apps, "App Totals" to tot)
 }
+fun addAverages(
+    store: Store, from: String, to: String,
+    sheets: List<Pair<String, List<List<Any>>>>
+): List<Pair<String, List<List<Any>>>> {
+    val dayMs = store.dailyTotals(from, to).filter { it.value > 0 }
+    val unl = store.unlocks(from, to)
+    val appsPerDay = store.rows(from, to).groupBy { it.day }.mapValues { it.value.size }
+    val n = dayMs.size
+    val total = dayMs.values.sum()
+    val avg = if (n > 0) total / n else 0L
+    val months = dayMs.entries.groupBy { it.key.take(7) }.map { e -> e.value.sumOf { it.value } }
+    val side = mutableListOf<List<Any>>(
+        listOf("AVERAGES", ""),
+        listOf("Days with data", n),
+        listOf("Total (h:mm)", hm(total)),
+        listOf("Daily average (h:mm)", hm(avg)),
+        listOf("Daily average (minutes)", mins(avg)),
+        listOf("Avg unlocks per day", if (n > 0) Math.round(unl.values.sum() * 10.0 / n) / 10.0 else 0.0),
+        listOf("Avg apps used per day", if (n > 0) Math.round(appsPerDay.values.sum() * 10.0 / n) / 10.0 else 0.0)
+    )
+    if (months.size > 1) side.add(listOf("Monthly average (h:mm)", hm(months.sum() / months.size)))
+
+    val idx = sheets.indexOfFirst { it.first == "Daily Summary" }.let { if (it < 0) 0 else it }
+    val rows = sheets[idx].second
+    val width = (rows.maxOfOrNull { it.size } ?: 0) + 1
+    val out = ArrayList<List<Any>>()
+    for (i in 0 until maxOf(rows.size, side.size)) {
+        val left: List<Any> = if (i < rows.size) rows[i] else emptyList()
+        val pad: List<Any> = List(width - left.size) { "" }
+        val right: List<Any> = if (i < side.size) side[i] else emptyList()
+        out.add(left + pad + right)
+    }
+    return sheets.mapIndexed { i, s -> if (i == idx) (s.first to out) else s }
+}
