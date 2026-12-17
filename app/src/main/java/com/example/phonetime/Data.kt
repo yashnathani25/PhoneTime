@@ -1,0 +1,207 @@
+package com.example.phonetime
+
+import android.app.AppOpsManager
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.os.Process
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import java.io.OutputStream
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+data class AppUse(val pkg: String, val label: String, val ms: Long)
+data class DayRow(val day: String, val pkg: String, val label: String, val ms: Long)
+
+class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "usage.db", null, 1) {
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE usage(day TEXT, pkg TEXT, label TEXT, ms INTEGER, PRIMARY KEY(day, pkg))")
+        db.execSQL("CREATE TABLE daily(day TEXT PRIMARY KEY, unlocks INTEGER)")
+    }
+    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
+
+    private fun <T> q(sql: String, vararg a: String, f: (Cursor) -> T): List<T> {
+        val out = ArrayList<T>()
+        readableDatabase.rawQuery(sql, arrayOf(*a)).use { while (it.moveToNext()) out.add(f(it)) }
+        return out
+    }
+
+    @Synchronized
+    fun saveDay(day: String, apps: List<AppUse>, unlocks: Int) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("usage", "day=?", arrayOf(day))
+            for (a in apps) {
+                val cv = ContentValues()
+                cv.put("day", day); cv.put("pkg", a.pkg); cv.put("label", a.label); cv.put("ms", a.ms)
+                db.insertWithOnConflict("usage", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            val d = ContentValues()
+            d.put("day", day); d.put("unlocks", unlocks)
+            db.insertWithOnConflict("daily", null, d, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
+    fun lastDay(): String? = q("SELECT MAX(day) FROM daily") { if (it.isNull(0)) null else it.getString(0) }.firstOrNull()
+    fun dailyTotals(f: String, t: String): Map<String, Long> =
+        q("SELECT day, SUM(ms) FROM usage WHERE day BETWEEN ? AND ? GROUP BY day", f, t) { it.getString(0) to it.getLong(1) }.toMap()
+    fun unlocks(f: String, t: String): Map<String, Int> =
+        q("SELECT day, unlocks FROM daily WHERE day BETWEEN ? AND ?", f, t) { it.getString(0) to it.getInt(1) }.toMap()
+    fun appTotals(f: String, t: String): List<AppUse> =
+        q("SELECT pkg, label, SUM(ms) s FROM usage WHERE day BETWEEN ? AND ? GROUP BY pkg ORDER BY s DESC", f, t) {
+            AppUse(it.getString(0), it.getString(1), it.getLong(2))
+        }
+    fun appDays(pkg: String, f: String, t: String): Map<String, Long> =
+        q("SELECT day, ms FROM usage WHERE pkg=? AND day BETWEEN ? AND ?", pkg, f, t) { it.getString(0) to it.getLong(1) }.toMap()
+    fun rows(f: String, t: String): List<DayRow> =
+        q("SELECT day, pkg, label, ms FROM usage WHERE day BETWEEN ? AND ?", f, t) {
+            DayRow(it.getString(0), it.getString(1), it.getString(2), it.getLong(3))
+        }
+}
+
+object Sync {
+    @Suppress("DEPRECATION")
+    fun hasAccess(c: Context): Boolean {
+        val ops = c.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        val mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.packageName)
+        return if (mode == AppOpsManager.MODE_DEFAULT)
+            c.checkCallingOrSelfPermission("android.permission.PACKAGE_USAGE_STATS") == PackageManager.PERMISSION_GRANTED
+        else mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    @Synchronized
+    fun run(c: Context) {
+        if (!hasAccess(c)) return
+        val store = Store(c)
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val last = store.lastDay()?.let { LocalDate.parse(it) }
+        var d = if (last == null) today.minusDays(9) else last.minusDays(1)
+        if (d.isBefore(today.minusDays(9))) d = today.minusDays(9)
+        while (!d.isAfter(today)) { syncDay(c, store, d, zone); d = d.plusDays(1) }
+    }
+
+    private fun syncDay(c: Context, store: Store, day: LocalDate, zone: ZoneId) {
+        val usm = c.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val from = day.atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val to = minOf(end, System.currentTimeMillis())
+        if (to <= from) return
+        val ev = usm.queryEvents(from, to)
+        val e = UsageEvents.Event()
+        val open = HashMap<String, Long>()
+        val total = HashMap<String, Long>()
+        var unlocks = 0
+        while (ev.hasNextEvent()) {
+            ev.getNextEvent(e)
+            val t = e.timeStamp
+            when (e.eventType) {
+                UsageEvents.Event.ACTIVITY_RESUMED -> if (!open.containsKey(e.packageName)) open[e.packageName] = t
+                UsageEvents.Event.ACTIVITY_PAUSED -> open.remove(e.packageName)?.let { s -> total.merge(e.packageName, t - s, Long::plus) }
+                UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+                    for ((p, s) in open) total.merge(p, t - s, Long::plus)
+                    open.clear()
+                }
+                UsageEvents.Event.KEYGUARD_HIDDEN -> unlocks++
+            }
+        }
+        val cap = if (to == end) 600_000L else Long.MAX_VALUE
+        for ((p, s) in open) total.merge(p, minOf(to - s, cap), Long::plus)
+        val pm = c.packageManager
+        val apps = total.filter { it.value >= 1000 && it.key != c.packageName && it.key != "com.android.systemui" }
+            .map { (p, ms) ->
+                val label = try { pm.getApplicationLabel(pm.getApplicationInfo(p, 0)).toString() }
+                catch (x: Exception) { p.substringAfterLast('.') }
+                AppUse(p, label, ms)
+            }
+        if (apps.isEmpty() && unlocks == 0) return
+        store.saveDay(day.toString(), apps, unlocks)
+    }
+}
+
+class SyncWorker(c: Context, p: WorkerParameters) : Worker(c, p) {
+    override fun doWork(): Result { Sync.run(applicationContext); return Result.success() }
+}
+
+fun schedule(c: Context) {
+    WorkManager.getInstance(c).enqueueUniquePeriodicWork(
+        "sync", ExistingPeriodicWorkPolicy.KEEP,
+        PeriodicWorkRequestBuilder<SyncWorker>(6, TimeUnit.HOURS).build()
+    )
+}
+
+object Xlsx {
+    private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+    private fun sheet(rows: List<List<Any>>): String {
+        val sb = StringBuilder("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>""")
+        rows.forEachIndexed { r, row ->
+            sb.append("<row r=\"${r + 1}\">")
+            row.forEachIndexed { c, v ->
+                val ref = "${'A' + c}${r + 1}"
+                if (v is Number) sb.append("<c r=\"$ref\"><v>$v</v></c>")
+                else sb.append("<c r=\"$ref\" t=\"inlineStr\"><is><t>${esc(v.toString())}</t></is></c>")
+            }
+            sb.append("</row>")
+        }
+        return sb.append("</sheetData></worksheet>").toString()
+    }
+
+    fun write(out: OutputStream, sheets: List<Pair<String, List<List<Any>>>>) {
+        val x = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"""
+        val rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        ZipOutputStream(out).use { z ->
+            fun put(n: String, s: String) { z.putNextEntry(ZipEntry(n)); z.write(s.toByteArray()); z.closeEntry() }
+            val ct = StringBuilder("""$x<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>""")
+            val wb = StringBuilder("""$x<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="$rel"><sheets>""")
+            val wr = StringBuilder("""$x<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
+            sheets.forEachIndexed { i, (name, rows) ->
+                val n = i + 1
+                ct.append("""<Override PartName="/xl/worksheets/sheet$n.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>""")
+                wb.append("""<sheet name="${esc(name)}" sheetId="$n" r:id="rId$n"/>""")
+                wr.append("""<Relationship Id="rId$n" Type="$rel/worksheet" Target="worksheets/sheet$n.xml"/>""")
+                put("xl/worksheets/sheet$n.xml", sheet(rows))
+            }
+            put("[Content_Types].xml", ct.append("</Types>").toString())
+            put("_rels/.rels", """$x<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="$rel/officeDocument" Target="xl/workbook.xml"/></Relationships>""")
+            put("xl/workbook.xml", wb.append("</sheets></workbook>").toString())
+            put("xl/_rels/workbook.xml.rels", wr.append("</Relationships>").toString())
+        }
+    }
+}
+
+private fun mins(ms: Long): Double = Math.round(ms / 6000.0) / 10.0
+private fun hm(ms: Long): String { val m = ms / 60000; return "${m / 60}:${(m % 60).toString().padStart(2, '0')}" }
+
+fun buildExport(store: Store, from: String, to: String): List<Pair<String, List<List<Any>>>> {
+    val rows = store.rows(from, to)
+    val unl = store.unlocks(from, to)
+    val byDay = rows.groupBy { it.day }
+    val daily = mutableListOf<List<Any>>(listOf("Date", "Total minutes", "Total (h:mm)", "Unlocks", "Apps used"))
+    for (d in (byDay.keys + unl.keys).sorted()) {
+        val ms = byDay[d]?.sumOf { it.ms } ?: 0L
+        daily.add(listOf(d, mins(ms), hm(ms), unl[d] ?: 0, byDay[d]?.size ?: 0))
+    }
+    val apps = mutableListOf<List<Any>>(listOf("Date", "App", "Package", "Minutes"))
+    for (r in rows.sortedWith(compareBy<DayRow> { it.day }.thenByDescending { it.ms })) apps.add(listOf(r.day, r.label, r.pkg, mins(r.ms)))
+    val tot = mutableListOf<List<Any>>(listOf("App", "Package", "Total minutes", "Total hours", "Days used", "Avg min per day used"))
+    rows.groupBy { it.pkg }.values.sortedByDescending { l -> l.sumOf { it.ms } }.forEach { l ->
+        val ms = l.sumOf { it.ms }
+        tot.add(listOf(l[0].label, l[0].pkg, mins(ms), Math.round(ms / 360000.0) / 10.0, l.size, mins(ms / l.size)))
+    }
+    return listOf("Daily Summary" to daily, "App Usage" to apps, "App Totals" to tot)
+}
