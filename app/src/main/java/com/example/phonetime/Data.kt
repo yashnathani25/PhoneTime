@@ -21,6 +21,7 @@ import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import android.content.Intent
 
 data class AppUse(val pkg: String, val label: String, val ms: Long)
 data class DayRow(val day: String, val pkg: String, val label: String, val ms: Long)
@@ -122,7 +123,9 @@ object Sync {
         val cap = if (to == end) 600_000L else Long.MAX_VALUE
         for ((p, s) in open) total.merge(p, minOf(to - s, cap), Long::plus)
         val pm = c.packageManager
-        val apps = total.filter { it.value >= 1000 && it.key != c.packageName && it.key != "com.android.systemui" }
+                val launchers = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+            .map { it.activityInfo.packageName }.toSet()
+        val apps = total.filter { it.value >= 1000 && it.key != c.packageName && it.key != "com.android.systemui" && it.key !in launchers }
             .map { (p, ms) ->
                 val label = try { pm.getApplicationLabel(pm.getApplicationInfo(p, 0)).toString() }
                 catch (x: Exception) { p.substringAfterLast('.') }
