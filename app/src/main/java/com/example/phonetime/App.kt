@@ -72,7 +72,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        schedule(this)
+                val appCtx = applicationContext
+        Thread { schedule(appCtx) }.start()
         setContent {
             PhoneTimeApp(access, tick, store, { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }) { f, t, name ->
                 pending = f to t
