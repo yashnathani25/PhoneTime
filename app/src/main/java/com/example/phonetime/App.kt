@@ -60,7 +60,7 @@ class MainActivity : ComponentActivity() {
         if (uri != null && p != null) {
             lifecycleScope.launch(Dispatchers.IO) {
                 val ok = try {
-                    contentResolver.openOutputStream(uri)?.use { Xlsx.write(it, buildExport(store, p.first, p.second)) }
+                    contentResolver.openOutputStream(uri)?.use { Xlsx.write(it, addAverages(store, p.first, p.second, buildExport(store, p.first, p.second))) }
                     true
                 } catch (e: Exception) { false }
                 withContext(Dispatchers.Main) {
