@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
@@ -72,7 +73,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-                val appCtx = applicationContext
+        val appCtx = applicationContext
         Thread { schedule(appCtx) }.start()
         setContent {
             PhoneTimeApp(access, tick, store, { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }) { f, t, name ->
@@ -86,9 +87,10 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         access = Sync.hasAccess(this)
         val now = System.currentTimeMillis()
-        if (access && now - lastSync > 60_000) {
+        if (access && now - lastSync > 120_000) {
             lastSync = now
             lifecycleScope.launch(Dispatchers.IO) {
+                delay(2500)
                 Sync.run(this@MainActivity)
                 withContext(Dispatchers.Main) { tick = tick + 1 }
             }
@@ -103,7 +105,7 @@ private val Dim = Color(0xFF8B95A5)
 private val Line = Color(0xFF262D38)
 
 enum class Mode(val title: String) { DAY("Day"), WEEK("Week"), MONTH("Month"), YEAR("Year") }
-private class Snap(val totals: Map<String, Long>, val unlocks: Map<String, Int>, val apps: List<AppUse>)
+private data class Snap(val totals: Map<String, Long>, val unlocks: Map<String, Int>, val apps: List<AppUse>)
 private class Opt(val title: String, val sub: String, val from: String, val to: String, val file: String)
 
 private fun fmt(ms: Long): String { val m = ms / 60000; return if (m >= 60) "${m / 60}h ${m % 60}m" else "${m}m" }
@@ -177,6 +179,7 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
     var snap by remember { mutableStateOf<Snap?>(null) }
     var appDays by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var avgs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    val appCtx = LocalContext.current.applicationContext
     val r = rangeOf(mode, anchor)
     val f = r.first.toString()
     val t = r.second.toString()
@@ -215,6 +218,11 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
             )
         }
     }
+
+    LaunchedEffect(snap) {
+        val list = snap?.apps ?: return@LaunchedEffect
+        withContext(Dispatchers.IO) { list.take(20).forEach { IconCache.load(appCtx, it.pkg) } }
+    }
     BackHandler(enabled = sel != null) { sel = null }
 
     val s = snap
@@ -251,7 +259,7 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
             }
             val list = appDays.entries.filter { it.value > 0 }.sortedByDescending { it.key }
             items(list, key = { it.key }) { e ->
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(14.dp)) {
+                Row(Modifier.fillMaxWidth().background(Card, RoundedCornerShape(14.dp)).padding(14.dp)) {
                     Text(LocalDate.parse(e.key).format(DateTimeFormatter.ofPattern("EEE, d MMM")), color = Color.White, modifier = Modifier.weight(1f))
                     Text(fmt(e.value), color = Dim)
                 }
@@ -316,25 +324,8 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
             if (apps.isEmpty()) {
                 item { Text("No data for this period yet. Tracking starts from the day you install the app.", color = Dim) }
             } else {
-                items(apps, key = { it.pkg }) { a ->
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card)
-                            .clickable { sel = a }.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        AppIcon(a.pkg, a.label)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Row {
-                                Text(a.label, color = Color.White, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                Text(fmt(a.ms), color = Dim)
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Line)) {
-                                Box(Modifier.fillMaxWidth((a.ms.toFloat() / maxMs).coerceIn(0.02f, 1f)).fillMaxHeight().background(Accent))
-                            }
-                        }
-                    }
+                items(apps, key = { it.pkg }, contentType = { "app" }) { a ->
+                    AppRow(a, maxMs) { sel = a }
                 }
             }
         }
@@ -371,8 +362,29 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
 }
 
 @Composable
+private fun AppRow(a: AppUse, maxMs: Long, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(Card, RoundedCornerShape(16.dp)).clickable(onClick = onClick).padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AppIcon(a.pkg, a.label)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Row {
+                Text(a.label, color = Color.White, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Text(fmt(a.ms), color = Dim)
+            }
+            Spacer(Modifier.height(6.dp))
+            Box(Modifier.fillMaxWidth().height(4.dp).background(Line, CircleShape)) {
+                Box(Modifier.fillMaxWidth((a.ms.toFloat() / maxMs).coerceIn(0.02f, 1f)).fillMaxHeight().background(Accent, CircleShape))
+            }
+        }
+    }
+}
+
+@Composable
 private fun CardBox(content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Card).padding(18.dp), content = content)
+    Column(Modifier.fillMaxWidth().background(Card, RoundedCornerShape(20.dp)).padding(18.dp), content = content)
 }
 
 @Composable
@@ -413,22 +425,25 @@ private fun BarChart(items: List<Pair<String, Long>>) {
 }
 
 private object IconCache {
-    val cache = LruCache<String, ImageBitmap>(150)
+    private val cache = LruCache<String, ImageBitmap>(200)
+    fun peek(pkg: String): ImageBitmap? = cache.get(pkg)
+
+    @Synchronized
+    fun load(ctx: android.content.Context, pkg: String): ImageBitmap? {
+        cache.get(pkg)?.let { return it }
+        return try {
+            val b = ctx.packageManager.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap()
+            cache.put(pkg, b)
+            b
+        } catch (e: Exception) { null }
+    }
 }
 
 @Composable
 private fun AppIcon(pkg: String, label: String, size: Dp = 40.dp) {
     val ctx = LocalContext.current.applicationContext
-    val bmp by produceState<ImageBitmap?>(IconCache.cache.get(pkg), pkg) {
-        if (value == null) {
-            value = withContext(Dispatchers.Default) {
-                try {
-                    val b = ctx.packageManager.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap()
-                    IconCache.cache.put(pkg, b)
-                    b
-                } catch (e: Exception) { null }
-            }
-        }
+    val bmp by produceState<ImageBitmap?>(IconCache.peek(pkg), pkg) {
+        if (value == null) value = withContext(Dispatchers.IO) { IconCache.load(ctx, pkg) }
     }
     val b = bmp
     if (b != null) Image(bitmap = b, contentDescription = null, modifier = Modifier.size(size).clip(RoundedCornerShape(10.dp)))
