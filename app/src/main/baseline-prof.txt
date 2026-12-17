@@ -1,0 +1,10 @@
+HSPLandroidx/compose/**;->**(**)**
+HSPLandroidx/activity/**;->**(**)**
+HSPLandroidx/lifecycle/**;->**(**)**
+HSPLandroidx/core/**;->**(**)**
+HSPLandroidx/work/**;->**(**)**
+HSPLcom/example/phonetime/**;->**(**)**
+Landroidx/compose/**;
+Landroidx/activity/**;
+Landroidx/lifecycle/**;
+Lcom/example/phonetime/**;
