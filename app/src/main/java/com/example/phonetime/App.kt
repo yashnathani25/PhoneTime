@@ -3,6 +3,7 @@ package com.example.phonetime
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
+import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -26,6 +27,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +51,7 @@ class MainActivity : ComponentActivity() {
     private var access by mutableStateOf(false)
     private var tick by mutableIntStateOf(0)
     private var pending: Pair<String, String>? = null
+    private var lastSync = 0L
 
     private val saver = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -81,9 +84,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         access = Sync.hasAccess(this)
-        if (access) lifecycleScope.launch(Dispatchers.IO) {
-            Sync.run(this@MainActivity)
-            withContext(Dispatchers.Main) { tick = tick + 1 }
+        val now = System.currentTimeMillis()
+        if (access && now - lastSync > 60_000) {
+            lastSync = now
+            lifecycleScope.launch(Dispatchers.IO) {
+                Sync.run(this@MainActivity)
+                withContext(Dispatchers.Main) { tick = tick + 1 }
+            }
         }
     }
 }
@@ -131,9 +138,10 @@ private fun buckets(m: Mode, r: Pair<LocalDate, LocalDate>, d: Map<String, Long>
     Mode.MONTH -> (0 until r.first.lengthOfMonth()).map { i ->
         (if (i == 0 || (i + 1) % 5 == 0) "${i + 1}" else "") to (d[r.first.plusDays(i.toLong()).toString()] ?: 0L)
     }
-    Mode.YEAR -> (1..12).map { mo ->
-        val p = "%04d-%02d".format(r.first.year, mo)
-        "JFMAMJJASOND"[mo - 1].toString() to d.filterKeys { it.startsWith(p) }.values.sum()
+    Mode.YEAR -> {
+        val sums = LongArray(12)
+        for ((k, v) in d) { val mo = k.substring(5, 7).toInt(); sums[mo - 1] += v }
+        (1..12).map { mo -> "JFMAMJJASOND"[mo - 1].toString() to sums[mo - 1] }
     }
 }
 
@@ -167,16 +175,44 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
     var dlg by remember { mutableStateOf(false) }
     var snap by remember { mutableStateOf<Snap?>(null) }
     var appDays by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var avgs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     val r = rangeOf(mode, anchor)
     val f = r.first.toString()
     val t = r.second.toString()
 
     LaunchedEffect(mode, anchor, tick, sel) {
-        val s = withContext(Dispatchers.IO) { Snap(store.dailyTotals(f, t), store.unlocks(f, t), store.appTotals(f, t)) }
         val a = sel
-        val ad = if (a == null) emptyMap() else withContext(Dispatchers.IO) { store.appDays(a.pkg, f, t) }
-        snap = s
-        appDays = ad
+        val res = withContext(Dispatchers.IO) {
+            val s = Snap(store.dailyTotals(f, t), store.unlocks(f, t), store.appTotals(f, t))
+            val ad = if (a == null) emptyMap() else store.appDays(a.pkg, f, t)
+            s to ad
+        }
+        snap = res.first
+        appDays = res.second
+    }
+
+    LaunchedEffect(tick) {
+        avgs = withContext(Dispatchers.IO) {
+            val all = store.dailyTotals("0000-01-01", "9999-12-31").filter { it.value > 0 }
+            fun perDay(from: String, to: String): Long {
+                val v = all.filterKeys { it >= from && it <= to }.values
+                return if (v.isEmpty()) 0L else v.sum() / v.size
+            }
+            val now = LocalDate.now()
+            val w = rangeOf(Mode.WEEK, now)
+            val mo = rangeOf(Mode.MONTH, now)
+            val y = rangeOf(Mode.YEAR, now)
+            val months = all.entries.groupBy { it.key.take(7) }.values.map { l -> l.sumOf { it.value } }
+            val years = all.entries.groupBy { it.key.take(4) }.values.map { l -> l.sumOf { it.value } }
+            listOf(
+                "Daily avg · this week" to fmt(perDay(w.first.toString(), w.second.toString())),
+                "Daily avg · this month" to fmt(perDay(mo.first.toString(), mo.second.toString())),
+                "Daily avg · this year" to fmt(perDay(y.first.toString(), y.second.toString())),
+                "Daily avg · all time" to fmt(perDay("0000-01-01", "9999-12-31")),
+                "Monthly avg (per month)" to fmt(if (months.isEmpty()) 0L else months.sum() / months.size),
+                "Yearly avg (per year)" to fmt(if (years.isEmpty()) 0L else years.sum() / years.size)
+            )
+        }
     }
     BackHandler(enabled = sel != null) { sel = null }
 
@@ -188,6 +224,8 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
     val maxMs = (apps.firstOrNull()?.ms ?: 1L).coerceAtLeast(1L)
     val canNext = rangeOf(mode, shift(mode, anchor, 1)).first <= LocalDate.now()
     val chosen = sel
+    val chartData = remember(mode, anchor, snap) { buckets(mode, r, s?.totals ?: emptyMap()) }
+    val appChart = remember(mode, anchor, appDays) { buckets(mode, r, appDays) }
 
     if (chosen != null) {
         val dayTotal = appDays.values.sum()
@@ -206,7 +244,7 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
                     Text(label(mode, anchor), color = Dim)
                     if (mode != Mode.DAY) {
                         Spacer(Modifier.height(16.dp))
-                        BarChart(buckets(mode, r, appDays))
+                        BarChart(appChart)
                     }
                 }
             }
@@ -260,7 +298,19 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
                     }
                 }
             }
-            if (mode != Mode.DAY) item { CardBox { BarChart(buckets(mode, r, s?.totals ?: emptyMap())) } }
+            if (mode != Mode.DAY) item { CardBox { BarChart(chartData) } }
+            item {
+                CardBox {
+                    Text("Averages", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(10.dp))
+                    avgs.forEach { (n, v) ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                            Text(n, color = Dim, modifier = Modifier.weight(1f))
+                            Text(v, color = Color.White, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
             item { Text("Apps", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
             if (apps.isEmpty()) {
                 item { Text("No data for this period yet. Tracking starts from the day you install the app.", color = Dim) }
@@ -361,13 +411,26 @@ private fun BarChart(items: List<Pair<String, Long>>) {
     }
 }
 
+private object IconCache {
+    val cache = LruCache<String, ImageBitmap>(150)
+}
+
 @Composable
 private fun AppIcon(pkg: String, label: String, size: Dp = 40.dp) {
-    val ctx = LocalContext.current
-    val bmp = remember(pkg) {
-        try { ctx.packageManager.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap() } catch (e: Exception) { null }
+    val ctx = LocalContext.current.applicationContext
+    val bmp by produceState<ImageBitmap?>(IconCache.cache.get(pkg), pkg) {
+        if (value == null) {
+            value = withContext(Dispatchers.Default) {
+                try {
+                    val b = ctx.packageManager.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap()
+                    IconCache.cache.put(pkg, b)
+                    b
+                } catch (e: Exception) { null }
+            }
+        }
     }
-    if (bmp != null) Image(bitmap = bmp, contentDescription = null, modifier = Modifier.size(size).clip(RoundedCornerShape(10.dp)))
+    val b = bmp
+    if (b != null) Image(bitmap = b, contentDescription = null, modifier = Modifier.size(size).clip(RoundedCornerShape(10.dp)))
     else Box(Modifier.size(size).clip(CircleShape).background(Line), contentAlignment = Alignment.Center) {
         Text(label.take(1).uppercase(), color = Accent, fontWeight = FontWeight.Bold)
     }
