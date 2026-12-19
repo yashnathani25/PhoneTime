@@ -50,9 +50,18 @@ import java.time.temporal.TemporalAdjusters
 class MainActivity : ComponentActivity() {
     private val store by lazy { Store(this) }
     private var access by mutableStateOf(false)
+    private var callAccess by mutableStateOf(false)
     private var tick by mutableIntStateOf(0)
     private var pending: Pair<String, String>? = null
     private var lastSync = 0L
+
+    private val callPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        callAccess = granted
+        if (granted) lifecycleScope.launch(Dispatchers.IO) {
+            Sync.run(this@MainActivity)
+            withContext(Dispatchers.Main) { tick = tick + 1 }
+        }
+    }
 
     private val saver = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -76,7 +85,7 @@ class MainActivity : ComponentActivity() {
         val appCtx = applicationContext
         Thread { schedule(appCtx) }.start()
         setContent {
-            PhoneTimeApp(access, tick, store, { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }) { f, t, name ->
+            PhoneTimeApp(access, callAccess, tick, store, { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }, { callPermission.launch(android.Manifest.permission.READ_CALL_LOG) }) { f, t, name ->
                 pending = f to t
                 saver.launch(name)
             }
@@ -86,6 +95,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         access = Sync.hasAccess(this)
+        callAccess = checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val now = System.currentTimeMillis()
         if (access && now - lastSync > 120_000) {
             lastSync = now
@@ -149,10 +159,10 @@ private fun buckets(m: Mode, r: Pair<LocalDate, LocalDate>, d: Map<String, Long>
 }
 
 @Composable
-fun PhoneTimeApp(access: Boolean, tick: Int, store: Store, onGrant: () -> Unit, onExport: (String, String, String) -> Unit) {
+fun PhoneTimeApp(access: Boolean, callAccess: Boolean, tick: Int, store: Store, onGrant: () -> Unit, onGrantCalls: () -> Unit, onExport: (String, String, String) -> Unit) {
     MaterialTheme(colorScheme = darkColorScheme(primary = Accent, background = Bg, surface = Card)) {
         Surface(Modifier.fillMaxSize(), color = Bg) {
-            if (!access) Permission(onGrant) else Home(tick, store, onExport)
+            if (!access) Permission(onGrant) else Home(callAccess, tick, store, onGrantCalls, onExport)
         }
     }
 }
@@ -171,13 +181,14 @@ private fun Permission(onGrant: () -> Unit) {
 }
 
 @Composable
-private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> Unit) {
+private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () -> Unit, onExport: (String, String, String) -> Unit) {
     var mode by remember { mutableStateOf(Mode.WEEK) }
     var anchor by remember { mutableStateOf(LocalDate.now()) }
     var sel by remember { mutableStateOf<AppUse?>(null) }
     var dlg by remember { mutableStateOf(false) }
     var snap by remember { mutableStateOf<Snap?>(null) }
     var appDays by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var calls by remember { mutableStateOf(CallSummary()) }
     var avgs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     val appCtx = LocalContext.current.applicationContext
     val r = rangeOf(mode, anchor)
@@ -189,10 +200,12 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
         val res = withContext(Dispatchers.IO) {
             val s = Snap(store.dailyTotals(f, t), store.unlocks(f, t), store.appTotals(f, t))
             val ad = if (a == null) emptyMap() else store.appDays(a.pkg, f, t)
-            s to ad
+            val cs = store.callSummary(f, t)
+            Triple(s, ad, cs)
         }
         snap = res.first
         appDays = res.second
+        calls = res.third
     }
 
     LaunchedEffect(tick) {
@@ -238,6 +251,8 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
 
     if (chosen != null) {
         val dayTotal = appDays.values.sum()
+        val periodDays = (java.time.temporal.ChronoUnit.DAYS.between(r.first, r.second) + 1).coerceAtLeast(1)
+        val dailyAverage = dayTotal / periodDays
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -251,6 +266,11 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
                 CardBox {
                     Text(fmt(dayTotal), color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Bold)
                     Text(label(mode, anchor), color = Dim)
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth()) {
+                        Stat("Daily average", fmt(dailyAverage), Modifier.weight(1f))
+                        Stat("Days in period", "$periodDays", Modifier.weight(1f))
+                    }
                     if (mode != Mode.DAY) {
                         Spacer(Modifier.height(16.dp))
                         BarChart(appChart)
@@ -308,6 +328,31 @@ private fun Home(tick: Int, store: Store, onExport: (String, String, String) -> 
                 }
             }
             if (mode != Mode.DAY) item { CardBox { BarChart(chartData) } }
+            item {
+                CardBox {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Call duration", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                            Text(if (callAccess) "SIM calls · separate from screen time" else "Allow call-log access to see SIM call statistics", color = Dim, fontSize = 12.sp)
+                        }
+                        if (!callAccess) TextButton(onClick = onGrantCalls) { Text("Allow") }
+                    }
+                    if (callAccess) {
+                        Spacer(Modifier.height(12.dp))
+                        Row(Modifier.fillMaxWidth()) {
+                            Stat("Total duration", fmt(calls.durationMs), Modifier.weight(1f))
+                            Stat("Calls", "${calls.count}", Modifier.weight(1f))
+                            Stat("Avg / call", fmt(calls.averageDurationMs), Modifier.weight(1f))
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(Modifier.fillMaxWidth()) {
+                            Stat("Incoming", "${calls.incoming}", Modifier.weight(1f))
+                            Stat("Outgoing", "${calls.outgoing}", Modifier.weight(1f))
+                            Stat("Missed", "${calls.missed}", Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
             item {
                 CardBox {
                     Text("Averages", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
