@@ -116,6 +116,7 @@ private val Line = Color(0xFF262D38)
 
 enum class Mode(val title: String) { DAY("Day"), WEEK("Week"), MONTH("Month"), YEAR("Year") }
 private data class Snap(val totals: Map<String, Long>, val unlocks: Map<String, Int>, val apps: List<AppUse>)
+private data class HomeLoad(val snap: Snap, val appDays: Map<String, Long>, val appTrend: Map<String, Long>, val calls: CallSummary)
 private class Opt(val title: String, val sub: String, val from: String, val to: String, val file: String)
 
 private fun fmt(ms: Long): String { val m = ms / 60000; return if (m >= 60) "${m / 60}h ${m % 60}m" else "${m}m" }
@@ -188,24 +189,28 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
     var dlg by remember { mutableStateOf(false) }
     var snap by remember { mutableStateOf<Snap?>(null) }
     var appDays by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var appTrendDays by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var calls by remember { mutableStateOf(CallSummary()) }
     var avgs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     val appCtx = LocalContext.current.applicationContext
     val r = rangeOf(mode, anchor)
     val f = r.first.toString()
     val t = r.second.toString()
+    val trendRange = if (mode == Mode.DAY) rangeOf(Mode.WEEK, anchor) else r
 
     LaunchedEffect(mode, anchor, tick, sel) {
         val a = sel
         val res = withContext(Dispatchers.IO) {
             val s = Snap(store.dailyTotals(f, t), store.unlocks(f, t), store.appTotals(f, t))
             val ad = if (a == null) emptyMap() else store.appDays(a.pkg, f, t)
+            val trend = if (a == null) emptyMap() else store.appDays(a.pkg, trendRange.first.toString(), trendRange.second.toString())
             val cs = store.callSummary(f, t)
-            Triple(s, ad, cs)
+            HomeLoad(s, ad, trend, cs)
         }
-        snap = res.first
-        appDays = res.second
-        calls = res.third
+        snap = res.snap
+        appDays = res.appDays
+        appTrendDays = res.appTrend
+        calls = res.calls
     }
 
     LaunchedEffect(tick) {
@@ -248,6 +253,7 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
     val chosen = sel
     val chartData = remember(mode, anchor, snap) { buckets(mode, r, s?.totals ?: emptyMap()) }
     val appChart = remember(mode, anchor, appDays) { buckets(mode, r, appDays) }
+    val appTrendChart = remember(mode, anchor, appTrendDays) { buckets(Mode.WEEK, trendRange, appTrendDays) }
 
     if (chosen != null) {
         val dayTotal = appDays.values.sum()
@@ -271,8 +277,11 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
                         Stat("Daily average", fmt(dailyAverage), Modifier.weight(1f))
                         Stat("Days in period", "$periodDays", Modifier.weight(1f))
                     }
-                    if (mode != Mode.DAY) {
-                        Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(16.dp))
+                    if (mode == Mode.DAY) {
+                        Text("7-day usage trend", color = Dim, fontSize = 12.sp)
+                        BarChart(appTrendChart)
+                    } else {
                         BarChart(appChart)
                     }
                 }
@@ -350,6 +359,9 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
                             Stat("Outgoing", "${calls.outgoing}", Modifier.weight(1f))
                             Stat("Missed", "${calls.missed}", Modifier.weight(1f))
                         }
+                        Spacer(Modifier.height(10.dp))
+                        val daysInRange = (java.time.temporal.ChronoUnit.DAYS.between(r.first, r.second) + 1).coerceAtLeast(1)
+                        Stat("Average calls per day", String.format("%.1f", calls.count.toDouble() / daysInRange), Modifier.fillMaxWidth())
                     }
                 }
             }
