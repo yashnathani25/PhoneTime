@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "819203685922",
+    "project_id": "phonetime-c2636",
+    "storage_bucket": "phonetime-c2636.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:819203685922:android:8e258072f07ac0e5b2147b",
+        "android_client_info": {
+          "package_name": "com.example.phonetime"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDxW1WrRLJyHwVRiRzg6sqjyOXZk-035JU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
