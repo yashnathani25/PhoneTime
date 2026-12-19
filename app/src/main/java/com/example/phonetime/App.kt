@@ -215,24 +215,30 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
 
     LaunchedEffect(tick) {
         avgs = withContext(Dispatchers.IO) {
-            val all = store.dailyTotals("0000-01-01", "9999-12-31").filter { it.value > 0 }
-            fun perDay(from: String, to: String): Long {
-                val v = all.filterKeys { it >= from && it <= to }.values
-                return if (v.isEmpty()) 0L else v.sum() / v.size
-            }
+            val all = store.dailyTotals("0000-01-01", "9999-12-31")
             val now = LocalDate.now()
+            val start = store.trackingStart()?.let { LocalDate.parse(it) } ?: now
+            fun perDay(from: LocalDate, to: LocalDate): Long {
+                val first = maxOf(from, start)
+                val lastDate = minOf(to, now)
+                if (lastDate.isBefore(first)) return 0L
+                val sum = all.filterKeys { it >= first.toString() && it <= lastDate.toString() }.values.sum()
+                return sum / (java.time.temporal.ChronoUnit.DAYS.between(first, lastDate) + 1)
+            }
             val w = rangeOf(Mode.WEEK, now)
             val mo = rangeOf(Mode.MONTH, now)
             val y = rangeOf(Mode.YEAR, now)
-            val months = all.entries.groupBy { it.key.take(7) }.values.map { l -> l.sumOf { it.value } }
-            val years = all.entries.groupBy { it.key.take(4) }.values.map { l -> l.sumOf { it.value } }
+            val months = generateSequence(start.withDayOfMonth(1)) { it.plusMonths(1) }.takeWhile { !it.isAfter(now.withDayOfMonth(1)) }.toList()
+            val years = (start.year..now.year).toList()
+            val monthTotals = months.map { month -> all.filterKeys { it.startsWith(month.toString().take(7)) }.values.sum() }
+            val yearTotals = years.map { year -> all.filterKeys { it.startsWith(year.toString()) }.values.sum() }
             listOf(
-                "Daily avg · this week" to fmt(perDay(w.first.toString(), w.second.toString())),
-                "Daily avg · this month" to fmt(perDay(mo.first.toString(), mo.second.toString())),
-                "Daily avg · this year" to fmt(perDay(y.first.toString(), y.second.toString())),
-                "Daily avg · all time" to fmt(perDay("0000-01-01", "9999-12-31")),
-                "Monthly avg (per month)" to fmt(if (months.isEmpty()) 0L else months.sum() / months.size),
-                "Yearly avg (per year)" to fmt(if (years.isEmpty()) 0L else years.sum() / years.size)
+                "Daily avg · this week" to fmt(perDay(w.first, w.second)),
+                "Daily avg · this month" to fmt(perDay(mo.first, mo.second)),
+                "Daily avg · this year" to fmt(perDay(y.first, y.second)),
+                "Daily avg · all time" to fmt(perDay(start, now)),
+                "Monthly avg (per month)" to fmt(if (monthTotals.isEmpty()) 0L else monthTotals.sum() / monthTotals.size),
+                "Yearly avg (per year)" to fmt(if (yearTotals.isEmpty()) 0L else yearTotals.sum() / yearTotals.size)
             )
         }
     }
@@ -245,7 +251,10 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
 
     val s = snap
     val total = s?.totals?.values?.sum() ?: 0L
-    val active = s?.totals?.count { it.value > 0 } ?: 0
+    val trackingStart = store.trackingStart()?.let { LocalDate.parse(it) } ?: LocalDate.now()
+    val periodFirst = maxOf(r.first, trackingStart)
+    val periodLast = minOf(r.second, LocalDate.now())
+    val trackedDays = if (periodLast.isBefore(periodFirst)) 0L else java.time.temporal.ChronoUnit.DAYS.between(periodFirst, periodLast) + 1
     val unl = s?.unlocks?.values?.sum() ?: 0
     val apps = s?.apps ?: emptyList()
     val maxMs = (apps.firstOrNull()?.ms ?: 1L).coerceAtLeast(1L)
@@ -257,8 +266,11 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
 
     if (chosen != null) {
         val dayTotal = appDays.values.sum()
-        val periodDays = (java.time.temporal.ChronoUnit.DAYS.between(r.first, minOf(r.second, LocalDate.now())) + 1).coerceAtLeast(1)
-        val dailyAverage = dayTotal / periodDays
+        val trackingStart = store.trackingStart()?.let { LocalDate.parse(it) } ?: LocalDate.now()
+        val periodFirst = maxOf(r.first, trackingStart)
+        val periodLast = minOf(r.second, LocalDate.now())
+        val periodDays = if (periodLast.isBefore(periodFirst)) 0L else java.time.temporal.ChronoUnit.DAYS.between(periodFirst, periodLast) + 1
+        val dailyAverage = if (periodDays > 0) dayTotal / periodDays else 0L
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -275,7 +287,7 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
                     Spacer(Modifier.height(8.dp))
                     Row(Modifier.fillMaxWidth()) {
                         Stat("Daily average", fmt(dailyAverage), Modifier.weight(1f))
-                        Stat("Days in period", "$periodDays", Modifier.weight(1f))
+                        Stat("Days tracked", "$periodDays", Modifier.weight(1f))
                     }
                     Spacer(Modifier.height(16.dp))
                     if (mode == Mode.DAY) {
@@ -330,7 +342,7 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
                     Spacer(Modifier.height(16.dp))
                     Row(Modifier.fillMaxWidth()) {
                         if (mode == Mode.DAY) Stat("Most used", apps.firstOrNull()?.label ?: "–", Modifier.weight(1f))
-                        else Stat("Daily avg", fmt(if (active > 0) total / active else 0L), Modifier.weight(1f))
+                        else Stat("Daily avg", fmt(if (trackedDays > 0) total / trackedDays else 0L), Modifier.weight(1f))
                         Stat("Unlocks", "$unl", Modifier.weight(1f))
                         Stat("Apps", "${apps.size}", Modifier.weight(1f))
                     }
@@ -360,7 +372,7 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
                             Stat("Missed", "${calls.missed}", Modifier.weight(1f))
                         }
                         Spacer(Modifier.height(10.dp))
-                        val daysInRange = (java.time.temporal.ChronoUnit.DAYS.between(r.first, minOf(r.second, LocalDate.now())) + 1).coerceAtLeast(1)
+                        val daysInRange = trackedDays.coerceAtLeast(1)
                         Stat("Average calls per day", String.format("%.1f", calls.count.toDouble() / daysInRange), Modifier.fillMaxWidth())
                     }
                 }
