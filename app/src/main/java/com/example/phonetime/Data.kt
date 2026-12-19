@@ -30,14 +30,19 @@ data class CallSummary(val durationMs: Long = 0L, val count: Int = 0, val incomi
     val averageDurationMs: Long get() = if (count > 0) durationMs / count else 0L
 }
 
-class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "usage.db", null, 2) {
+class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "usage.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE usage(day TEXT, pkg TEXT, label TEXT, ms INTEGER, PRIMARY KEY(day, pkg))")
         db.execSQL("CREATE TABLE daily(day TEXT PRIMARY KEY, unlocks INTEGER)")
         db.execSQL("CREATE TABLE calls(day TEXT PRIMARY KEY, duration_ms INTEGER NOT NULL, call_count INTEGER NOT NULL, incoming INTEGER NOT NULL, outgoing INTEGER NOT NULL, missed INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE tracking_state(id INTEGER PRIMARY KEY CHECK(id=1), start_day TEXT NOT NULL)")
     }
     override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {
         if (o < 2) db.execSQL("CREATE TABLE IF NOT EXISTS calls(day TEXT PRIMARY KEY, duration_ms INTEGER NOT NULL, call_count INTEGER NOT NULL, incoming INTEGER NOT NULL, outgoing INTEGER NOT NULL, missed INTEGER NOT NULL)")
+        if (o < 3) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS tracking_state(id INTEGER PRIMARY KEY CHECK(id=1), start_day TEXT NOT NULL)")
+            db.execSQL("INSERT OR IGNORE INTO tracking_state(id, start_day) SELECT 1, MIN(day) FROM daily HAVING MIN(day) IS NOT NULL")
+        }
     }
 
     private fun <T> q(sql: String, vararg a: String, f: (Cursor) -> T): List<T> {
@@ -65,6 +70,9 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "usage.db",
     }
 
     fun lastDay(): String? = q("SELECT MAX(day) FROM daily") { if (it.isNull(0)) null else it.getString(0) }.firstOrNull()
+    @Synchronized
+    fun ensureTrackingStart(day: String) { writableDatabase.execSQL("INSERT OR IGNORE INTO tracking_state(id, start_day) VALUES(1, ?)", arrayOf(day)) }
+    fun trackingStart(): String? = q("SELECT start_day FROM tracking_state WHERE id=1") { it.getString(0) }.firstOrNull()
     fun dailyTotals(f: String, t: String): Map<String, Long> =
         q("SELECT day, SUM(ms) FROM usage WHERE day BETWEEN ? AND ? GROUP BY day", f, t) { it.getString(0) to it.getLong(1) }.toMap()
     fun unlocks(f: String, t: String): Map<String, Int> =
@@ -114,6 +122,7 @@ object Sync {
         val last = store.lastDay()?.let { LocalDate.parse(it) }
         var d = if (last == null) today.minusDays(9) else last.minusDays(1)
         if (d.isBefore(today.minusDays(9))) d = today.minusDays(9)
+        store.ensureTrackingStart(d.toString())
         while (!d.isAfter(today)) { syncDay(c, store, d, zone); d = d.plusDays(1) }
         if (c.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) syncCalls(c, store, today, zone)
     }
@@ -210,7 +219,6 @@ object Sync {
                 catch (x: Exception) { p.substringAfterLast('.') }
                 AppUse(p, label, ms)
             }
-        if (apps.isEmpty() && unlocks == 0) return
         store.saveDay(day.toString(), apps, unlocks)
     }
 }
