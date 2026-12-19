@@ -22,16 +22,23 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import android.content.Intent
+import android.provider.CallLog
 
 data class AppUse(val pkg: String, val label: String, val ms: Long)
 data class DayRow(val day: String, val pkg: String, val label: String, val ms: Long)
+data class CallSummary(val durationMs: Long = 0L, val count: Int = 0, val incoming: Int = 0, val outgoing: Int = 0, val missed: Int = 0) {
+    val averageDurationMs: Long get() = if (count > 0) durationMs / count else 0L
+}
 
-class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "usage.db", null, 1) {
+class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "usage.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE usage(day TEXT, pkg TEXT, label TEXT, ms INTEGER, PRIMARY KEY(day, pkg))")
         db.execSQL("CREATE TABLE daily(day TEXT PRIMARY KEY, unlocks INTEGER)")
+        db.execSQL("CREATE TABLE calls(day TEXT PRIMARY KEY, duration_ms INTEGER NOT NULL, call_count INTEGER NOT NULL, incoming INTEGER NOT NULL, outgoing INTEGER NOT NULL, missed INTEGER NOT NULL)")
     }
-    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {
+        if (o < 2) db.execSQL("CREATE TABLE IF NOT EXISTS calls(day TEXT PRIMARY KEY, duration_ms INTEGER NOT NULL, call_count INTEGER NOT NULL, incoming INTEGER NOT NULL, outgoing INTEGER NOT NULL, missed INTEGER NOT NULL)")
+    }
 
     private fun <T> q(sql: String, vararg a: String, f: (Cursor) -> T): List<T> {
         val out = ArrayList<T>()
@@ -68,6 +75,20 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx.applicationContext, "usage.db",
         }
     fun appDays(pkg: String, f: String, t: String): Map<String, Long> =
         q("SELECT day, ms FROM usage WHERE pkg=? AND day BETWEEN ? AND ?", pkg, f, t) { it.getString(0) to it.getLong(1) }.toMap()
+    @Synchronized
+    fun saveCallDay(day: String, summary: CallSummary) {
+        val cv = ContentValues().apply {
+            put("day", day); put("duration_ms", summary.durationMs); put("call_count", summary.count)
+            put("incoming", summary.incoming); put("outgoing", summary.outgoing); put("missed", summary.missed)
+        }
+        writableDatabase.insertWithOnConflict("calls", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun callSummary(f: String, t: String): CallSummary =
+        q("SELECT COALESCE(SUM(duration_ms),0), COALESCE(SUM(call_count),0), COALESCE(SUM(incoming),0), COALESCE(SUM(outgoing),0), COALESCE(SUM(missed),0) FROM calls WHERE day BETWEEN ? AND ?", f, t) {
+            CallSummary(it.getLong(0), it.getInt(1), it.getInt(2), it.getInt(3), it.getInt(4))
+        }.firstOrNull() ?: CallSummary()
+
     fun rows(f: String, t: String): List<DayRow> =
         q("SELECT day, pkg, label, ms FROM usage WHERE day BETWEEN ? AND ?", f, t) {
             DayRow(it.getString(0), it.getString(1), it.getString(2), it.getLong(3))
@@ -94,6 +115,40 @@ object Sync {
         var d = if (last == null) today.minusDays(9) else last.minusDays(1)
         if (d.isBefore(today.minusDays(9))) d = today.minusDays(9)
         while (!d.isAfter(today)) { syncDay(c, store, d, zone); d = d.plusDays(1) }
+        if (c.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) syncCalls(c, store, today, zone)
+    }
+
+    private fun syncCalls(c: Context, store: Store, today: LocalDate, zone: ZoneId) {
+        var day = today.minusDays(9)
+        while (!day.isAfter(today)) {
+            val from = day.atStartOfDay(zone).toInstant().toEpochMilli()
+            val to = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            var durationMs = 0L
+            var count = 0
+            var incoming = 0
+            var outgoing = 0
+            var missed = 0
+            val projection = arrayOf(CallLog.Calls.TYPE, CallLog.Calls.DURATION)
+            c.contentResolver.query(
+                CallLog.Calls.CONTENT_URI, projection,
+                "${CallLog.Calls.DATE} >= ? AND ${CallLog.Calls.DATE} < ?",
+                arrayOf(from.toString(), to.toString()), null
+            )?.use { cursor ->
+                val typeCol = cursor.getColumnIndexOrThrow(CallLog.Calls.TYPE)
+                val durationCol = cursor.getColumnIndexOrThrow(CallLog.Calls.DURATION)
+                while (cursor.moveToNext()) {
+                    val type = cursor.getInt(typeCol)
+                    val seconds = cursor.getLong(durationCol).coerceAtLeast(0L)
+                    when (type) {
+                        CallLog.Calls.INCOMING_TYPE -> { incoming++; if (seconds > 0) { count++; durationMs += seconds * 1000L } }
+                        CallLog.Calls.OUTGOING_TYPE -> { outgoing++; if (seconds > 0) { count++; durationMs += seconds * 1000L } }
+                        CallLog.Calls.MISSED_TYPE -> missed++
+                    }
+                }
+            }
+            store.saveCallDay(day.toString(), CallSummary(durationMs, count, incoming, outgoing, missed))
+            day = day.plusDays(1)
+        }
     }
 
     private fun syncDay(c: Context, store: Store, day: LocalDate, zone: ZoneId) {
