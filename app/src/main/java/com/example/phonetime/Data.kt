@@ -180,6 +180,30 @@ object Sync {
         val pm = c.packageManager
                 val launchers = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
             .map { it.activityInfo.packageName }.toSet()
+        // Remove the call interval from the foreground Phone/Dialer app total.
+        // Call duration remains available only in the separate call statistics table.
+        if (c.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
+            var callMs = 0L
+            c.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.DURATION, CallLog.Calls.TYPE),
+                "${CallLog.Calls.DATE} >= ? AND ${CallLog.Calls.DATE} < ?",
+                arrayOf(from.toString(), end.toString()), null
+            )?.use { cursor ->
+                val durationCol = cursor.getColumnIndexOrThrow(CallLog.Calls.DURATION)
+                val typeCol = cursor.getColumnIndexOrThrow(CallLog.Calls.TYPE)
+                while (cursor.moveToNext()) {
+                    val type = cursor.getInt(typeCol)
+                    if (type == CallLog.Calls.INCOMING_TYPE || type == CallLog.Calls.OUTGOING_TYPE) {
+                        callMs += cursor.getLong(durationCol).coerceAtLeast(0L) * 1000L
+                    }
+                }
+            }
+            val phonePkg = total.keys
+                .filter { it.contains("dialer", true) || it.contains("incall", true) || it.contains("phone", true) }
+                .maxByOrNull { total[it] ?: 0L }
+            if (phonePkg != null && callMs > 0L) total[phonePkg] = ((total[phonePkg] ?: 0L) - callMs).coerceAtLeast(0L)
+        }
         val apps = total.filter { it.value >= 1000 && it.key != c.packageName && it.key != "com.android.systemui" && it.key !in launchers }
             .map { (p, ms) ->
                 val label = try { pm.getApplicationLabel(pm.getApplicationInfo(p, 0)).toString() }
