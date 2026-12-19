@@ -257,7 +257,7 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
 
     if (chosen != null) {
         val dayTotal = appDays.values.sum()
-        val periodDays = (java.time.temporal.ChronoUnit.DAYS.between(r.first, r.second) + 1).coerceAtLeast(1)
+        val periodDays = (java.time.temporal.ChronoUnit.DAYS.between(r.first, minOf(r.second, LocalDate.now())) + 1).coerceAtLeast(1)
         val dailyAverage = dayTotal / periodDays
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             item {
@@ -360,7 +360,7 @@ private fun Home(callAccess: Boolean, tick: Int, store: Store, onGrantCalls: () 
                             Stat("Missed", "${calls.missed}", Modifier.weight(1f))
                         }
                         Spacer(Modifier.height(10.dp))
-                        val daysInRange = (java.time.temporal.ChronoUnit.DAYS.between(r.first, r.second) + 1).coerceAtLeast(1)
+                        val daysInRange = (java.time.temporal.ChronoUnit.DAYS.between(r.first, minOf(r.second, LocalDate.now())) + 1).coerceAtLeast(1)
                         Stat("Average calls per day", String.format("%.1f", calls.count.toDouble() / daysInRange), Modifier.fillMaxWidth())
                     }
                 }
