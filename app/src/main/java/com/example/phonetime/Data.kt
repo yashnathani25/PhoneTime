@@ -299,21 +299,28 @@ fun addAverages(
     store: Store, from: String, to: String,
     sheets: List<Pair<String, List<List<Any>>>>
 ): List<Pair<String, List<List<Any>>>> {
-    val dayMs = store.dailyTotals(from, to).filter { it.value > 0 }
+    val dayMs = store.dailyTotals(from, to)
     val unl = store.unlocks(from, to)
     val appsPerDay = store.rows(from, to).groupBy { it.day }.mapValues { it.value.size }
-    val n = dayMs.size
+    val trackingStart = store.trackingStart()?.let { LocalDate.parse(it) }
+    val requestedFirst = LocalDate.parse(from)
+    val requestedLast = minOf(LocalDate.parse(to), LocalDate.now())
+    val firstTracked = trackingStart?.let { maxOf(requestedFirst, it) } ?: requestedFirst
+    val n = if (requestedLast.isBefore(firstTracked)) 0L else java.time.temporal.ChronoUnit.DAYS.between(firstTracked, requestedLast) + 1
     val total = dayMs.values.sum()
     val avg = if (n > 0) total / n else 0L
-    val months = dayMs.entries.groupBy { it.key.take(7) }.map { e -> e.value.sumOf { it.value } }
+    val months = if (n > 0) generateSequence(firstTracked.withDayOfMonth(1)) { it.plusMonths(1) }
+        .takeWhile { !it.isAfter(requestedLast.withDayOfMonth(1)) }
+        .map { month -> dayMs.filterKeys { it.startsWith(month.toString().take(7)) }.values.sum() }.toList()
+    else emptyList()
     val side = mutableListOf<List<Any>>(
         listOf("AVERAGES", ""),
-        listOf("Days with data", n),
+        listOf("Days tracked", n),
         listOf("Total (h:mm)", hm(total)),
         listOf("Daily average (h:mm)", hm(avg)),
         listOf("Daily average (minutes)", mins(avg)),
-        listOf("Avg unlocks per day", if (n > 0) Math.round(unl.values.sum() * 10.0 / n) / 10.0 else 0.0),
-        listOf("Avg apps used per day", if (n > 0) Math.round(appsPerDay.values.sum() * 10.0 / n) / 10.0 else 0.0)
+        listOf("Avg unlocks per tracked day", if (n > 0) Math.round(unl.values.sum() * 10.0 / n) / 10.0 else 0.0),
+        listOf("Avg apps used per tracked day", if (n > 0) Math.round(appsPerDay.values.sum() * 10.0 / n) / 10.0 else 0.0)
     )
     if (months.size > 1) side.add(listOf("Monthly average (h:mm)", hm(months.sum() / months.size)))
 
